@@ -1,6 +1,8 @@
 import os
 import json
 import sqlite3
+import urllib.request
+import urllib.parse
 from datetime import datetime
 import streamlit as st
 import pandas as pd
@@ -49,6 +51,7 @@ st.markdown("""
     .badge-lx { background-color: #064e3b; color: #a7f3d0; border: 1px solid #10b981; }
     .badge-old { background-color: #713f12; color: #fde68a; border: 1px solid #f59e0b; }
     .badge-visited { background-color: #14532d; color: #86efac; border: 1px solid #22c55e; }
+    .badge-kakao-live { background-color: #78350f; color: #fef08a; border: 1px solid #eab308; }
     .nav-btn {
         display: inline-block;
         text-decoration: none;
@@ -73,7 +76,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ----------------------------------------------------
-# 2. 데이터베이스 & 로컬 스토리지 (방문 체크 / 메모)
+# 2. 데이터베이스 & 로컬 스토리지 (방문 체크 / 메모 / 사용자 추가 식당)
 # ----------------------------------------------------
 DB_PATH = os.path.join(os.path.dirname(__file__), "data", "user_visits.db")
 
@@ -88,6 +91,19 @@ def init_db():
             rating INTEGER DEFAULT 0,
             note TEXT,
             updated_at TEXT
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS custom_places (
+            id TEXT PRIMARY KEY,
+            name TEXT,
+            address TEXT,
+            menu TEXT,
+            lat REAL,
+            lng REAL,
+            category TEXT,
+            phone TEXT,
+            created_at TEXT
         )
     """)
     conn.commit()
@@ -110,7 +126,35 @@ def get_all_visits():
         }
     return res
 
-def save_visit_record(rest_id, visited, rating, note):
+def get_custom_places():
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    df = pd.read_sql_query("SELECT id, name, address, menu, lat, lng, category, phone FROM custom_places", conn)
+    conn.close()
+    if df.empty:
+        return []
+    records = []
+    for _, r in df.iterrows():
+        records.append({
+            "id": r["id"],
+            "name": r["name"],
+            "address": r["address"],
+            "menu": r["menu"],
+            "lat": float(r["lat"]) if pd.notna(r["lat"]) else None,
+            "lng": float(r["lng"]) if pd.notna(r["lng"]) else None,
+            "category": r["category"],
+            "phone": r["phone"] if pd.notna(r["phone"]) else "",
+            "region": "기타/등록",
+            "district": "",
+            "sources": ["내가 직접 등록한 식당"],
+            "source_count": 1,
+            "media": [],
+            "media_count": 0,
+            "visit_frequency": 0
+        })
+    return records
+
+def save_visit_record(rest_id, visited, rating, note, custom_place_data=None):
     init_db()
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -124,39 +168,113 @@ def save_visit_record(rest_id, visited, rating, note):
             note = excluded.note,
             updated_at = excluded.updated_at
     """, (rest_id, 1 if visited else 0, rating, note, now_str))
+    
+    if custom_place_data:
+        c.execute("""
+            INSERT INTO custom_places (id, name, address, menu, lat, lng, category, phone, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                address = excluded.address,
+                menu = excluded.menu,
+                lat = excluded.lat,
+                lng = excluded.lng,
+                category = excluded.category,
+                phone = excluded.phone
+        """, (
+            rest_id,
+            custom_place_data.get("name", ""),
+            custom_place_data.get("address", ""),
+            custom_place_data.get("menu", ""),
+            custom_place_data.get("lat"),
+            custom_place_data.get("lng"),
+            custom_place_data.get("category", ""),
+            custom_place_data.get("phone", ""),
+            now_str
+        ))
+        
     conn.commit()
     conn.close()
 
 # ----------------------------------------------------
-# 3. 마스터 맛집 데이터 로드
+# 3. 실시간 카카오 장소 검색 (DB 외 식당 검색 지원)
+# ----------------------------------------------------
+@st.cache_data(ttl=3600)
+def search_kakao_live_places(query):
+    if not query or len(query.strip()) < 2:
+        return []
+    encoded = urllib.parse.quote(query.strip())
+    url = f"https://search.map.kakao.com/mapsearch/map.daum?q={encoded}&msFlag=A&sort=0"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15",
+        "Referer": "https://m.map.kakao.com/"
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            res = json.loads(r.read().decode())
+            places = res.get("place", [])
+            results = []
+            for p in places[:12]:
+                cid = p.get("confirmid")
+                cname = p.get("last_cate_name") or p.get("cate_name_depth2") or "음식점"
+                p_name = p.get("name") or "식당"
+                p_addr = p.get("new_address") or p.get("address") or ""
+                p_lat = float(p.get("lat")) if p.get("lat") else None
+                p_lng = float(p.get("lon")) if p.get("lon") else None
+                if not p_lat or not p_lng:
+                    continue
+                results.append({
+                    "id": f"K_{cid}",
+                    "name": p_name,
+                    "address": p_addr,
+                    "lat": p_lat,
+                    "lng": p_lng,
+                    "category": cname,
+                    "menu": cname,
+                    "rating": float(p.get("rating_average") or 0),
+                    "phone": p.get("tel") or "",
+                    "sources": ["카카오 실시간 검색"],
+                    "source_count": 1,
+                    "media": [],
+                    "media_count": 0,
+                    "visit_frequency": 0,
+                    "is_live_result": True
+                })
+            return results
+    except Exception:
+        return []
+
+# ----------------------------------------------------
+# 4. 마스터 맛집 데이터 로드
 # ----------------------------------------------------
 @st.cache_data
 def load_matzip_data():
     json_path = os.path.join(os.path.dirname(__file__), "data", "korea_matzip_master.json")
     if not os.path.exists(json_path):
-        # fallback to downloads if running locally
         json_path = os.path.join(os.path.dirname(__file__), "..", "downloads", "korea_matzip_master.json")
     with open(json_path, "r", encoding="utf-8") as f:
         records = json.load(f)
     return records
 
-all_records = load_matzip_data()
+base_records = load_matzip_data()
+custom_records = get_custom_places()
+all_records = custom_records + base_records
 visits_map = get_all_visits()
 
 # ----------------------------------------------------
-# 4. 사이드바 - 검색 및 필터 컨트롤
+# 5. 사이드바 - 검색 및 필터 컨트롤
 # ----------------------------------------------------
 st.sidebar.markdown("### 🔍 맛집 필터")
 
-search_kw = st.sidebar.text_input("식당명 · 메뉴 · 동/구 검색", placeholder="예: 한우, 설렁탕, 여의도, 하동관")
+search_kw = st.sidebar.text_input("식당명 · 메뉴 · 동/구 검색", placeholder="예: 부영보신탕, 한우, 여의도, 설렁탕")
 
 # 권역 목록 추출
-regions = ["전체"] + sorted(list(set(r.get("region") for r in all_records if r.get("region") and r.get("region") != "해외")))
+regions = ["전체"] + sorted(list(set(r.get("region") for r in base_records if r.get("region") and r.get("region") != "해외")))
 selected_region = st.sidebar.selectbox("📍 권역 선택", regions, index=0)
 
 # 시군구 목록
 if selected_region != "전체":
-    districts = ["전체"] + sorted(list(set(r.get("district") for r in all_records if r.get("region") == selected_region and r.get("district"))))
+    districts = ["전체"] + sorted(list(set(r.get("district") for r in base_records if r.get("region") == selected_region and r.get("district"))))
     selected_district = st.sidebar.selectbox(f"{selected_region} 시·군·구", districts, index=0)
 else:
     selected_district = "전체"
@@ -184,14 +302,14 @@ sort_option = st.sidebar.selectbox(
     index=0
 )
 
-# 필터 적용
+# 1차 내부 DB 필터링
 filtered = []
 for r in all_records:
     r_id = r["id"]
     is_visited = visits_map.get(r_id, {}).get("visited", False)
     
     # 1. 권역 필터
-    if selected_region != "전체" and r.get("region") != selected_region:
+    if selected_region != "전체" and r.get("region") != selected_region and r.get("region") != "기타/등록":
         continue
     if selected_district != "전체" and r.get("district") != selected_district:
         continue
@@ -226,6 +344,25 @@ for r in all_records:
             
     filtered.append(r)
 
+# 2차: 검색어가 있는데 내부 DB 결과가 적거나 없으면 카카오 실시간 검색 자동 보강
+live_places = []
+if search_kw and len(search_kw.strip()) >= 2:
+    live_places = search_kakao_live_places(search_kw.strip())
+    # 내부 DB에 이미 존재하는 상호+주소는 중복 제외
+    existing_keys = set((r["name"].replace(" ", ""), (r.get("address") or "")[:10].replace(" ", "")) for r in filtered)
+    unique_live = []
+    for lp in live_places:
+        key = (lp["name"].replace(" ", ""), lp["address"][:10].replace(" ", ""))
+        if key not in existing_keys:
+            unique_live.append(lp)
+    
+    if len(filtered) == 0:
+        # 내부 DB에 아예 없으면 실시간 검색 결과를 메인으로 채택
+        filtered = unique_live
+    else:
+        # 내부 DB 결과가 있어도 뒤에 실시간 검색 결과 추가 (통합 뷰)
+        filtered = filtered + unique_live
+
 # 정렬 적용
 if sort_option == "🌟 검증 매체 수 많은 순":
     filtered.sort(key=lambda x: (x.get("media_count") or 0, x.get("source_count") or 0, x.get("visit_frequency") or 0), reverse=True)
@@ -235,31 +372,32 @@ elif sort_option == "🔤 상호명 가나다순":
     filtered.sort(key=lambda x: x.get("name", ""))
 
 # ----------------------------------------------------
-# 5. 메인 레이아웃 및 헤더
+# 6. 메인 레이아웃 및 헤더
 # ----------------------------------------------------
 st.markdown("<div class='main-title'>🍽️ 전국 맛집 지도 · 접대 & 외식</div>", unsafe_allow_html=True)
-st.markdown(f"<div class='sub-title'>전국 검증 맛집 <b>7,781곳</b> 중 현재 조건에 맞는 맛집 <b>{len(filtered):,}곳</b>을 표시합니다.</div>", unsafe_allow_html=True)
+
+live_note = " (🌐 카카오 전국 실시간 검색 포함)" if (search_kw and len(search_kw.strip()) >= 2) else ""
+st.markdown(f"<div class='sub-title'>전국 검증 맛집 <b>{len(base_records):,}곳</b> + 내 등록 맛집 <b>{len(custom_records)}곳</b> 중 조건에 맞는 맛집 <b>{len(filtered):,}곳</b>{live_note}</div>", unsafe_allow_html=True)
 
 # 3개 탭 구성
 tab_map, tab_list, tab_my = st.tabs(["🗺️ 카카오·네비 연동 지도", "📋 맛집 목록 & 상세 카드", "📒 내 방문·접대 기록장"])
 
 # ----------------------------------------------------
-# 6. 탭 1: 지도 뷰 (Folium + 카카오맵 길찾기 딥링크)
+# 7. 탭 1: 지도 뷰 (Folium + 카카오맵 길찾기 딥링크)
 # ----------------------------------------------------
 with tab_map:
-    # 지도 중심 좌표 결정 (필터된 첫 번째 식당 기준, 없으면 서울시청)
     map_lat, map_lng, zoom_start = 37.5665, 126.9780, 12
     valid_coords = [r for r in filtered if r.get("lat") and r.get("lng")]
     
     if valid_coords:
         if selected_region == "경기" and any("수원" in r.get("district","") for r in valid_coords):
             map_lat, map_lng, zoom_start = 37.2636, 127.0286, 12
-        elif selected_region == "대구&경북" or selected_region == "경북":
+        elif selected_region in ("대구&경북", "경북"):
             map_lat, map_lng, zoom_start = 36.0190, 129.3435, 10
-        elif selected_region != "전체":
+        elif selected_region != "전체" or search_kw:
             map_lat = sum(r["lat"] for r in valid_coords[:20]) / min(20, len(valid_coords))
             map_lng = sum(r["lng"] for r in valid_coords[:20]) / min(20, len(valid_coords))
-            zoom_start = 12
+            zoom_start = 14 if search_kw else 12
     
     m = folium.Map(
         location=[map_lat, map_lng],
@@ -270,7 +408,6 @@ with tab_map:
     
     marker_cluster = MarkerCluster(name="맛집 클러스터").add_to(m)
     
-    # 모바일 속도를 위해 최대 300곳 클러스터 마커 생성
     display_limit = 250
     display_items = valid_coords[:display_limit]
     
@@ -282,15 +419,15 @@ with tab_map:
         freq = r.get("visit_frequency")
         media = r.get("media", [])
         is_visited = visits_map.get(r_id, {}).get("visited", False)
+        is_live = r.get("is_live_result", False)
         
-        # 카카오맵 / 카카오내비 딥링크 URL
         kakao_navi_url = f"https://map.kakao.com/link/to/{name},{r['lat']},{r['lng']}"
         kakao_map_url = f"https://map.kakao.com/link/map/{name},{r['lat']},{r['lng']}"
-        naver_url = f"https://search.naver.com/search.naver?where=nexearch&query={name}+{addr}"
         
-        # 팝업 HTML
         badge_html = ""
-        if freq and freq >= 1:
+        if is_live:
+            badge_html += "<span style='background:#78350f;color:#fef08a;padding:2px 6px;border-radius:10px;font-size:11px;'>카카오 실시간 검색</span> "
+        elif freq and freq >= 1:
             badge_html += f"<span style='background:#1e3a8a;color:#93c5fd;padding:2px 6px;border-radius:10px;font-size:11px;'>법카 {freq}회</span> "
         for m_name in media[:2]:
             badge_html += f"<span style='background:#831843;color:#fbcfe8;padding:2px 6px;border-radius:10px;font-size:11px;'>{m_name}</span> "
@@ -310,7 +447,7 @@ with tab_map:
         </div>
         """
         
-        icon_color = "green" if is_visited else ("red" if freq and freq >= 10 else "blue")
+        icon_color = "green" if is_visited else ("orange" if is_live else ("red" if freq and freq >= 10 else "blue"))
         folium.Marker(
             location=[r["lat"], r["lng"]],
             popup=folium.Popup(popup_content, max_width=260),
@@ -324,7 +461,7 @@ with tab_map:
         st.caption(f"💡 지도 반응 속도를 위해 상위 {display_limit}곳의 핀을 먼저 표시했습니다. 상세 목록이나 검색어로 좁혀보실 수 있습니다.")
 
 # ----------------------------------------------------
-# 7. 탭 2: 리스트 뷰 및 방문 기록 모달/카드
+# 8. 탭 2: 리스트 뷰 및 방문 기록 모달/카드
 # ----------------------------------------------------
 with tab_list:
     st.markdown(f"#### 📋 맛집 리스트 ({len(filtered):,}곳)")
@@ -335,6 +472,7 @@ with tab_list:
         is_visited = v_data.get("visited", False)
         current_note = v_data.get("note", "")
         current_rating = v_data.get("rating", 0)
+        is_live = r.get("is_live_result", False)
         
         kakao_navi = f"https://map.kakao.com/link/to/{r['name']},{r.get('lat','')},{r.get('lng','')}"
         kakao_map = f"https://map.kakao.com/link/map/{r['name']},{r.get('lat','')},{r.get('lng','')}"
@@ -343,8 +481,9 @@ with tab_list:
         with st.container():
             col_main, col_action = st.columns([3, 1])
             with col_main:
-                # 뱃지 구성
                 badges = []
+                if is_live:
+                    badges.append("<span class='badge badge-kakao-live'>🌐 카카오 실시간 검색</span>")
                 if r.get("visit_frequency"):
                     badges.append(f"<span class='badge badge-law'>법카 {r['visit_frequency']}회 집행</span>")
                 for med in r.get("media", []):
@@ -362,7 +501,6 @@ with tab_list:
                 phone_str = f" · 📞 {r['phone']}" if r.get("phone") else ""
                 st.write(f"📍 **주소:** {r.get('address')}{phone_str}")
                 
-                # 버튼 링크
                 btn_html = f"""
                 <a href='{kakao_navi}' target='_blank' class='nav-btn nav-btn-kakao'>🚗 카카오내비 길찾기</a>
                 <a href='{kakao_map}' target='_blank' class='nav-btn nav-btn-kakao'>🗺️ 카카오맵 열기</a>
@@ -376,20 +514,21 @@ with tab_list:
                     new_rating = st.slider("내 평점", 1, 5, value=current_rating if current_rating > 0 else 4, key=f"r_{r_id}")
                     new_note = st.text_area("접대 메모 / 룸 / 추천메뉴", value=current_note, placeholder="예: 4인 룸 예약 필수, 갈비탕 추천", key=f"n_{r_id}", height=80)
                     if st.button("저장", key=f"save_{r_id}"):
-                        save_visit_record(r_id, new_visited, new_rating, new_note)
+                        custom_data = r if is_live else None
+                        save_visit_record(r_id, new_visited, new_rating, new_note, custom_place_data=custom_data)
                         st.success("저장 완료!")
                         st.rerun()
             st.markdown("---")
 
 # ----------------------------------------------------
-# 8. 탭 3: 내 방문·접대 기록장
+# 9. 탭 3: 내 방문·접대 기록장
 # ----------------------------------------------------
 with tab_my:
     visited_ids = [rid for rid, v in visits_map.items() if v.get("visited")]
     st.markdown(f"#### 📒 내가 가본 식당 & 접대 기록장 ({len(visited_ids)}곳)")
     
     if not visited_ids:
-        st.info("아직 '가본 곳'으로 체크된 식당이 없습니다. 리스트에서 [가본 곳 체크]를 누르고 메모를 남겨보세요!")
+        st.info("아직 '가본 곳'으로 체크된 식당이 없습니다. 리스트에서 [가본 곳 체크]를 누르고 메모를 남겨보세요! (실시간 검색한 식당도 저장하면 영구 등록됩니다.)")
     else:
         visited_records = []
         for r in all_records:
@@ -397,7 +536,7 @@ with tab_my:
                 v_info = visits_map[r["id"]]
                 visited_records.append({
                     "상호명": r["name"],
-                    "지역": f"{r.get('region','')} {r.get('district','')}",
+                    "지역": f"{r.get('region','')} {r.get('district','')}".strip(),
                     "대표메뉴": r.get("menu") or r.get("category"),
                     "내 평점": f"{'⭐' * v_info.get('rating', 0)}",
                     "접대 메모": v_info.get("note", ""),
